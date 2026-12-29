@@ -6,6 +6,7 @@ import queue
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import unquote
 
 NODE_ID = os.environ["NODE_ID"]
 RAW_PEERS = [p.strip() for p in os.environ.get("PEERS", "").split(",") if p.strip()]
@@ -33,6 +34,17 @@ def send_json(addr: str, path: str, payload: dict, timeout: float = 1.0) -> bool
         if conn is not None:
             conn.close()
 
+def vc_equal(a: dict, b: dict) -> bool:
+    keys = a.keys() | b.keys()
+    return all(a.get(k, 0) == b.get(k, 0) for k in keys)
+
+def vc_happens_before(a: dict, b: dict) -> bool:
+    keys = a.keys() | b.keys()
+    return (
+        all(a.get(k, 0) <= b.get(k, 0) for k in keys)
+        and any(a.get(k, 0) < b.get(k, 0) for k in keys)
+    )
+
 
 class Node:
     def __init__(self, node_id: str, peers: dict[str, str]):
@@ -49,6 +61,10 @@ class Node:
         self.seq = 0
         self.log = []
         self.seen_ids = set()
+
+        # Part 4 state
+        self.kv = {}
+        self.kv_max = {}
 
 
         # По одной FIFO-очереди и одному фоновому воркеру на каждого пира
@@ -155,6 +171,52 @@ class Node:
             "vc": dict(incoming_vc),
         })
 
+    def _merge_kv(self, key: str, value, incoming_vc: dict):
+        versions = self.kv.setdefault(key, [])
+        for existing in versions:
+            ex_vc = existing["vc"]
+            if vc_equal(ex_vc, incoming_vc) or vc_happens_before(incoming_vc, ex_vc):
+                return  # дубль или более старая версия
+
+        # Выкидываем все версии, которые строго предшествуют входящей
+        versions[:] = [
+            existing for existing in versions
+            if not vc_happens_before(existing["vc"], incoming_vc)
+        ]
+        versions.append({"value": value, "vc": dict(incoming_vc)})
+
+        if self.node_id in incoming_vc:
+            self.kv_max[key] = max(self.kv_max.get(key, 0), incoming_vc[self.node_id])
+
+    def put_kv(self, key: str, value, context: dict | None) -> dict:
+        with self.lock:
+            new_vc = {k: v for k, v in (context or {}).items() if v > 0}
+            next_counter = max(new_vc.get(self.node_id, 0), self.kv_max.get(key, 0)) + 1
+            new_vc[self.node_id] = next_counter
+            self.kv_max[key] = next_counter
+
+            self._merge_kv(key, value, new_vc)
+            self._broadcast("/internal/kv", {
+                "key": key,
+                "value": value,
+                "vc": dict(new_vc),
+            })
+            return {"ok": True, "vc": dict(new_vc)}
+
+    def receive_kv(self, payload: dict) -> dict:
+        with self.lock:
+            self._merge_kv(payload["key"], payload["value"], payload["vc"])
+            return {"ok": True}
+
+    def get_kv(self, key: str) -> dict:
+        with self.lock:
+            return {
+                "versions": [
+                    {"value": item["value"], "vc": dict(item["vc"])}
+                    for item in self.kv.get(key, [])
+                ]
+            }
+
 
 node = Node(NODE_ID, PEERS)
 
@@ -177,6 +239,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, {"node": NODE_ID})
         if path == "/log":
             return self.reply(200, node.get_log())
+        if path.startswith("/kv/"):
+            key = unquote(path[4:])
+            return self.reply(200, node.get_kv(key))
         self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
@@ -186,9 +251,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, node.say(data["text"]))
         if path == "/internal/chat":
             return self.reply(200, node.receive_chat(self.body()))
+        if path == "/internal/kv":
+            return self.reply(200, node.receive_kv(self.body()))
         self.reply(404, {"error": "not implemented"})
 
     def do_PUT(self):
+        path = self.path.split("?", 1)[0]
+        if path.startswith("/kv/"):
+            key = unquote(path[4:])
+            data = self.body()
+            return self.reply(200, node.put_kv(key, data["value"], data.get("context")))
         self.reply(404, {"error": "not implemented"})
 
     def log_message(self, *args):
