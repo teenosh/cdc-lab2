@@ -66,6 +66,12 @@ class Node:
         self.kv = {}
         self.kv_max = {}
 
+        # Part 6 state
+        self.balance = 1000
+        self.tx_seq = 0
+        self.seen_tx_ids = set()
+        self.snap_seq = 0
+        self.snapshots = {}
 
         # По одной FIFO-очереди и одному фоновому воркеру на каждого пира
         self.outboxes = {pid: queue.Queue() for pid in peers}
@@ -217,6 +223,89 @@ class Node:
                 ]
             }
 
+    def get_balance(self) -> dict:
+        with self.lock:
+            return {"balance": self.balance}
+
+    def transfer(self, to: str, amount) -> dict | None:
+        with self.lock:
+            if to == self.node_id:
+                return {"ok": True, "balance": self.balance}
+            if to not in self.outboxes:
+                return None
+
+            self.balance -= amount
+            self.tx_seq += 1
+            tx = {
+                "id": f"{self.node_id}-tx-{self.tx_seq}",
+                "from": self.node_id,
+                "amount": amount,
+            }
+            self.outboxes[to].put(("/internal/transfer", tx))
+            return {"ok": True, "balance": self.balance}
+
+    def receive_transfer(self, tx: dict) -> dict:
+        with self.lock:
+            tx_id = tx["id"]
+            if tx_id in self.seen_tx_ids:
+                return {"ok": True, "duplicate": True}
+
+            self.seen_tx_ids.add(tx_id)
+            sender = tx["from"]
+            amount = tx["amount"]
+            self.balance += amount
+
+            for snap in self.snapshots.values():
+                if snap["recording"].get(sender):
+                    snap["in_flight"][sender].append(amount)
+
+            return {"ok": True}
+
+    def _start_snapshot_locked(self, snap_id: str, marker_from: str | None):
+        recording = {pid: (pid != marker_from) for pid in self.peers}
+        self.snapshots[snap_id] = {
+            "balance": self.balance,
+            "in_flight": {pid: [] for pid in self.peers},
+            "recording": recording,
+            "done": not any(recording.values()),
+        }
+        self._broadcast("/internal/marker", {
+            "id": snap_id,
+            "from": self.node_id,
+        })
+
+    def start_snapshot(self) -> dict:
+        with self.lock:
+            self.snap_seq += 1
+            snap_id = f"{self.node_id}-snap-{self.snap_seq}"
+            self._start_snapshot_locked(snap_id, marker_from=None)
+            return {"id": snap_id}
+
+    def receive_marker(self, marker: dict) -> dict:
+        with self.lock:
+            snap_id = marker["id"]
+            sender = marker["from"]
+
+            if snap_id not in self.snapshots:
+                self._start_snapshot_locked(snap_id, marker_from=sender)
+            else:
+                snap = self.snapshots[snap_id]
+                snap["recording"][sender] = False
+                snap["done"] = not any(snap["recording"].values())
+
+            return {"ok": True}
+
+    def get_snapshot(self, snap_id: str) -> dict | None:
+        with self.lock:
+            snap = self.snapshots.get(snap_id)
+            if snap is None:
+                return None
+            return {
+                "done": snap["done"],
+                "balance": snap["balance"],
+                "in_flight": {k: list(v) for k, v in snap["in_flight"].items()},
+            }
+
 
 node = Node(NODE_ID, PEERS)
 
@@ -242,6 +331,14 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/kv/"):
             key = unquote(path[4:])
             return self.reply(200, node.get_kv(key))
+        if path == "/balance":
+            return self.reply(200, node.get_balance())
+        if path.startswith("/snapshot/"):
+            snap_id = unquote(path[len("/snapshot/"):])
+            snap = node.get_snapshot(snap_id)
+            if snap is None:
+                return self.reply(404, {"error": "snapshot not found"})
+            return self.reply(200, snap)
         self.reply(404, {"error": "not implemented"})
 
     def do_POST(self):
@@ -253,8 +350,19 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(200, node.receive_chat(self.body()))
         if path == "/internal/kv":
             return self.reply(200, node.receive_kv(self.body()))
+        if path == "/transfer":
+            data = self.body()
+            res = node.transfer(data["to"], data["amount"])
+            if res is None:
+                return self.reply(400, {"error": "unknown peer"})
+            return self.reply(200, res)
+        if path == "/snapshot":
+            return self.reply(200, node.start_snapshot())
+        if path == "/internal/transfer":
+            return self.reply(200, node.receive_transfer(self.body()))
+        if path == "/internal/marker":
+            return self.reply(200, node.receive_marker(self.body()))
         self.reply(404, {"error": "not implemented"})
-
     def do_PUT(self):
         path = self.path.split("?", 1)[0]
         if path.startswith("/kv/"):
