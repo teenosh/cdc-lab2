@@ -40,9 +40,12 @@ class Node:
         self.peers = peers
         self.lock = threading.RLock()
 
-        # Part 1 & 2 state
+        # Part 1 & 2 & 3 state
         self.lamport = 0
         self.vc = {}
+        self.delivered_counts = {}
+        self.pending = []
+        self.pending_ids = set()
         self.seq = 0
         self.log = []
         self.seen_ids = set()
@@ -75,19 +78,24 @@ class Node:
             self.vc[self.node_id] = self.vc.get(self.node_id, 0) + 1
             vc_copy = dict(self.vc)
 
+            # Снимаем seen ДО добавления этого сообщения в свой лог
+            seen_copy = dict(self.delivered_counts)
+            self.delivered_counts[self.node_id] = self.delivered_counts.get(self.node_id, 0) + 1
+
             self.seq += 1
             msg = {
                 "id": f"{self.node_id}-{self.seq}",
                 "text": text,
                 "from": self.node_id,
                 "lamport": self.lamport,
-                "vc": vc_copy
+                "vc": vc_copy,
+                "seen": seen_copy,
             }
             self.log.append({
                 "text": msg["text"],
                 "from": msg["from"],
                 "lamport": msg["lamport"],
-                "vc": dict(vc_copy)
+                "vc": dict(vc_copy),
             })
             self.seen_ids.add(msg["id"])
             self._broadcast("/internal/chat", msg)
@@ -96,29 +104,56 @@ class Node:
     def receive_chat(self, msg: dict) -> dict:
         with self.lock:
             msg_id = msg["id"]
-            if msg_id in self.seen_ids:
+            if msg_id in self.seen_ids or msg_id in self.pending_ids:
                 return {"ok": True, "duplicate": True}
 
-            self.seen_ids.add(msg_id)
-            self.lamport = max(self.lamport, msg["lamport"]) + 1
+            if not self._can_deliver(msg["seen"]):
+                self.pending.append(msg)
+                self.pending_ids.add(msg_id)
+                return {"ok": True, "pending": True}
 
-            incoming_vc = msg["vc"]
-            for k, v in incoming_vc.items():
-                if v > self.vc.get(k, 0):
-                    self.vc[k] = v
-            self.vc[self.node_id] = self.vc.get(self.node_id, 0) + 1
+            self._apply_incoming(msg)
 
-            self.log.append({
-                "text": msg["text"],
-                "from": msg["from"],
-                "lamport": msg["lamport"],
-                "vc": dict(incoming_vc)
-            })
+            progressed = True
+            while progressed:
+                progressed = False
+                still_waiting = []
+                for m in self.pending:
+                    if self._can_deliver(m["seen"]):
+                        self.pending_ids.discard(m["id"])
+                        self._apply_incoming(m)
+                        progressed = True
+                    else:
+                        still_waiting.append(m)
+                self.pending = still_waiting
+
             return {"ok": True}
 
     def get_log(self) -> dict:
         with self.lock:
             return {"messages": list(self.log)}
+
+    def _can_deliver(self, msg_seen: dict) -> bool:
+        return all(self.delivered_counts.get(k, 0) >= v for k, v in msg_seen.items())
+
+    def _apply_incoming(self, msg: dict):
+        self.seen_ids.add(msg["id"])
+        self.lamport = max(self.lamport, msg["lamport"]) + 1
+
+        incoming_vc = msg["vc"]
+        for k, v in incoming_vc.items():
+            if v > self.vc.get(k, 0):
+                self.vc[k] = v
+        self.vc[self.node_id] = self.vc.get(self.node_id, 0) + 1
+
+        sender = msg["from"]
+        self.delivered_counts[sender] = self.delivered_counts.get(sender, 0) + 1
+        self.log.append({
+            "text": msg["text"],
+            "from": sender,
+            "lamport": msg["lamport"],
+            "vc": dict(incoming_vc),
+        })
 
 
 node = Node(NODE_ID, PEERS)
