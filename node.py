@@ -40,11 +40,13 @@ class Node:
         self.peers = peers
         self.lock = threading.RLock()
 
-        # Part 1 state
+        # Part 1 & 2 state
         self.lamport = 0
+        self.vc = {}
         self.seq = 0
         self.log = []
         self.seen_ids = set()
+
 
         # По одной FIFO-очереди и одному фоновому воркеру на каждого пира
         self.outboxes = {pid: queue.Queue() for pid in peers}
@@ -70,21 +72,26 @@ class Node:
     def say(self, text: str) -> dict:
         with self.lock:
             self.lamport += 1
+            self.vc[self.node_id] = self.vc.get(self.node_id, 0) + 1
+            vc_copy = dict(self.vc)
+
             self.seq += 1
             msg = {
                 "id": f"{self.node_id}-{self.seq}",
                 "text": text,
                 "from": self.node_id,
                 "lamport": self.lamport,
+                "vc": vc_copy
             }
             self.log.append({
                 "text": msg["text"],
                 "from": msg["from"],
                 "lamport": msg["lamport"],
+                "vc": dict(vc_copy)
             })
             self.seen_ids.add(msg["id"])
             self._broadcast("/internal/chat", msg)
-            return {"ok": True, "lamport": msg["lamport"]}
+            return {"ok": True, "lamport": msg["lamport"], "vc": dict(vc_copy)}
 
     def receive_chat(self, msg: dict) -> dict:
         with self.lock:
@@ -94,10 +101,18 @@ class Node:
 
             self.seen_ids.add(msg_id)
             self.lamport = max(self.lamport, msg["lamport"]) + 1
+
+            incoming_vc = msg["vc"]
+            for k, v in incoming_vc.items():
+                if v > self.vc.get(k, 0):
+                    self.vc[k] = v
+            self.vc[self.node_id] = self.vc.get(self.node_id, 0) + 1
+
             self.log.append({
                 "text": msg["text"],
                 "from": msg["from"],
                 "lamport": msg["lamport"],
+                "vc": dict(incoming_vc)
             })
             return {"ok": True}
 
